@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useRef } from 'react';
 import axios from 'axios';
 
 // Set global axios defaults
@@ -14,13 +14,23 @@ import {
   AlertCircle,
   Clock,
   RefreshCw,
-  Plus
+  Copy
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { createWorker } from 'tesseract.js';
 import toast from 'react-hot-toast';
 import { extractEntities, isSentence } from './utils/nlpUtils';
-import { extractMedicinesFromText, preprocessImage } from './utils/medicineUtils';
+import { extractMedicinesFromText, buildOcrImageVariants, getMedicineFocusedTextFromOcr } from './utils/medicineUtils';
+
+const configuredApiBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const resolveApiUrl = (path) => {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  if (configuredApiBase) {
+    return `${configuredApiBase}${normalizedPath}`;
+  }
+  // In Vite dev, use proxy (/api -> localhost:8000). In production served by backend, call direct backend routes.
+  return window.location.port === '5173' ? `/api${normalizedPath}` : normalizedPath;
+};
 
 const App = () => {
   const [medicine, setMedicine] = useState('');
@@ -29,10 +39,12 @@ const App = () => {
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  const [history, setHistory] = useState([]);
+  const [, setHistory] = useState([]);
   const [isListening, setIsListening] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [detectedMeds, setDetectedMeds] = useState([]);
+  const [extractedText, setExtractedText] = useState('');
+  const [originalImagePreview, setOriginalImagePreview] = useState('');
   const fileInputRef = useRef(null);
 
   const handleCheck = async (e) => {
@@ -42,16 +54,56 @@ const App = () => {
     setLoading(true);
     setError(null);
     try {
-      const response = await axios.post('/api/check-interaction', {
+      const payload = {
         medicine_name: medicine,
         food_item: food,
         health_condition: condition
+      };
+      const requestUrl = resolveApiUrl('/check-interaction');
+      console.log('[API] POST request:', { url: requestUrl, payload });
+      const response = await axios.post(requestUrl, payload);
+      console.log('[API] Response received:', {
+        status: response?.status,
+        data: response?.data
       });
       setResult(response.data);
       setHistory(prev => [response.data, ...prev.slice(0, 4)]);
     } catch (err) {
-      setError("Failed to check interaction. Please ensure the backend is running.");
-      console.error(err);
+      const status = err?.response?.status;
+      const responseDetail = err?.response?.data?.detail || err?.response?.data?.message;
+      const errorCode = err?.code;
+      const requestUrl = resolveApiUrl('/check-interaction');
+
+      console.error('[API] Interaction request failed:', {
+        url: requestUrl,
+        payload: {
+          medicine_name: medicine,
+          food_item: food,
+          health_condition: condition
+        },
+        status,
+        code: errorCode,
+        response: err?.response?.data,
+        message: err?.message
+      });
+
+      let message = 'Interaction check failed.';
+      if (status === 404) {
+        message = `API endpoint not found (404): ${requestUrl}`;
+      } else if (status === 408 || errorCode === 'ECONNABORTED') {
+        message = 'Backend timeout: request took too long.';
+      } else if (status === 0 || errorCode === 'ERR_NETWORK') {
+        message = 'Network/CORS error: unable to reach backend.';
+      } else if (status && responseDetail) {
+        message = `Backend error (${status}): ${responseDetail}`;
+      } else if (status) {
+        message = `Backend error (${status}): unable to process interaction request.`;
+      } else if (err?.message?.toLowerCase?.().includes('network')) {
+        message = 'Network error: backend unreachable or blocked.';
+      } else if (err?.message) {
+        message = `Request failed: ${err.message}`;
+      }
+      setError(message);
     } finally {
       setLoading(false);
     }
@@ -67,7 +119,10 @@ const App = () => {
       
       // 2. If local extraction is incomplete or ambiguous, use backend AI (Gemini)
       if (!localResult.medicine || !localResult.food) {
-        const response = await axios.post('/api/parse-voice-query', { audio_text: text });
+        const requestUrl = resolveApiUrl('/parse-voice-query');
+        console.log('[API] POST request:', { url: requestUrl, payload: { audio_text: text } });
+        const response = await axios.post(requestUrl, { audio_text: text });
+        console.log('[API] Response received:', { status: response?.status, data: response?.data });
         if (response.data.medicine) localResult.medicine = response.data.medicine;
         if (response.data.food) localResult.food = response.data.food;
       }
@@ -121,118 +176,184 @@ const App = () => {
   };
 
   const handleFileUpload = async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
+    const file = e?.target?.files?.[0];
+    if (!file) {
+      console.log('[OCR] No file selected.');
+      return;
+    }
+
+    if (!file?.type?.startsWith('image/')) {
+      toast.error('Please upload an image file only.');
+      console.error('[OCR] Invalid file type:', file?.type);
+      if (e?.target) e.target.value = '';
+      return;
+    }
 
     setIsScanning(true);
     setDetectedMeds([]);
+    setExtractedText('');
     const loadingToast = toast.loading('Initializing OCR...');
+    let worker = null;
 
     try {
-      console.log("DEBUG: handleFileUpload step 1 (File check)");
-      console.log("File details:", file.name, file.size, file.type);
+      console.log('[OCR] Upload started');
+      console.log('[OCR] File details:', {
+        name: file?.name,
+        size: file?.size,
+        type: file?.type
+      });
       
       // 1. Load Image
       const img = new Image();
       const reader = new FileReader();
       
-      console.log("DEBUG: handleFileUpload step 2 (FileReader start)");
+      console.log('[OCR] Reading selected file...');
       const imageData = await new Promise((resolve, reject) => {
-        reader.onload = (e) => {
-          console.log("DEBUG: FileReader onload triggered");
-          resolve(e.target.result);
+        reader.onload = (event) => {
+          console.log('[OCR] FileReader completed.');
+          resolve(event?.target?.result);
         };
         reader.onerror = () => {
-          console.error("DEBUG: FileReader error");
+          console.error('[OCR] FileReader failed.');
           reject(new Error("Failed to read file."));
         };
         reader.readAsDataURL(file);
       });
 
-      console.log("DEBUG: handleFileUpload step 3 (Image load start)");
+      console.log('[OCR] Loading image into memory...');
       await new Promise((resolve, reject) => {
         img.onload = () => {
-          console.log("DEBUG: Image onload triggered", img.width, img.height);
+          console.log('[OCR] Image loaded with size:', img?.width, img?.height);
           resolve();
         };
         img.onerror = () => {
-          console.error("DEBUG: Image onerror triggered");
+          console.error('[OCR] Failed to decode image.');
           reject(new Error("Failed to load image into memory."));
         };
         img.src = imageData;
       });
+      setOriginalImagePreview(imageData);
 
-      // 2. Preprocess
-      console.log("DEBUG: handleFileUpload step 4 (Preprocessing start)");
+      // 2. Build OCR variants (body-first + full image)
+      console.log('[OCR] Building OCR variants for body-focused extraction...');
       toast.loading('Processing image...', { id: loadingToast });
-      const processedB64 = preprocessImage(img);
-      console.log("DEBUG: Preprocessing complete");
+      let variants = [];
+      try {
+        variants = buildOcrImageVariants(img);
+      } catch (preprocessErr) {
+        console.warn('[OCR] Variant build failed, falling back to original image:', preprocessErr);
+        variants = [{ label: 'fallback-original', image: imageData, priority: 3 }];
+      }
+      if ((variants?.length ?? 0) === 0) {
+        variants = [{ label: 'fallback-original', image: imageData, priority: 3 }];
+      }
+      console.log('[OCR] OCR variants ready:', variants.map((variant) => variant?.label));
 
       // 3. OCR Execution (Modern Worker Pattern)
-      console.log("DEBUG: handleFileUpload step 5 (Tesseract Worker start)");
-      toast.loading('Initializing AI Engine...', { id: loadingToast });
-      const worker = await createWorker('eng', 1, {
-        logger: m => console.log("OCR Progress:", m.status, Math.round(m.progress * 100) + "%")
+      console.log('[OCR] Starting Tesseract worker...');
+      toast.loading('Running OCR...', { id: loadingToast });
+      worker = await createWorker('eng', 1, {
+        logger: (msg) => {
+          const percent = Math.round((msg?.progress ?? 0) * 100);
+          console.log('[OCR][Progress]', msg?.status, `${percent}%`);
+        }
       });
       
-      console.log("DEBUG: handleFileUpload step 6 (Recognize start)");
-      const ocrResult = await worker.recognize(processedB64);
-      
-      console.log("DEBUG: handleFileUpload step 7 (Process OCR Result)");
-      let finalLines = ocrResult?.data?.lines || [];
-      console.log(`OCR Lines Found: ${finalLines.length}`);
-      
-      // 3b. Fallback to original image if preprocessed failed
-      if (!finalLines || finalLines.length === 0) {
-        console.log("DEBUG: Preprocessed OCR failed, retrying with original...");
-        const fallbackResult = await worker.recognize(imageData);
-        finalLines = fallbackResult?.data?.lines || [];
-        console.log(`Original OCR Lines Found: ${finalLines?.length || 0}`);
-      }
-      
-      await worker.terminate();
-      console.log("DEBUG: Worker terminated");
-      
-      let candidates = [];
-      try {
-        console.log("DEBUG: Calling extraction logic");
-        candidates = extractMedicinesFromText(finalLines) || [];
-      } catch (extractErr) {
-        console.error("DEBUG: Extraction logic CRASHED:", extractErr);
-      }
-      
-      console.log("DEBUG: handleFileUpload step 8 (Mapping meds)");
-      let medsFound = (candidates || []).map(c => c?.name).filter(Boolean);
-      console.log("Meds Found Count:", medsFound.length);
-
-      // 4. Fallback to Cloud AI if nothing found locally
-      if (medsFound.length === 0) {
-        console.log("DEBUG: Local search empty, calling Cloud AI");
-        toast.loading('Consulting MediMeal Cloud AI...', { id: loadingToast });
+      let finalLines = [];
+      let fullRawText = '';
+      for (const variant of variants) {
         try {
-          const response = await axios.post('/api/scan-prescription', { image_b64: imageData });
-          medsFound = response?.data?.extracted_medicines || [];
-          console.log("Cloud AI Result:", medsFound);
-        } catch (apiErr) {
-          console.error("DEBUG: Cloud AI Request Failed:", apiErr);
-          if (apiErr.response?.status === 502) throw new Error("Backend offline (502)");
-          throw apiErr;
+          console.log(`[OCR] Running OCR on variant: ${variant?.label}`);
+          const ocrResult = await worker.recognize(variant?.image || imageData, {
+            tessedit_pageseg_mode: '6',
+            preserve_interword_spaces: '1',
+            tessjs_create_hocr: '0',
+            tessjs_create_tsv: '0'
+          });
+          const variantLines = ocrResult?.data?.lines ?? [];
+          const variantText = (ocrResult?.data?.text ?? '').trim();
+
+          console.log('[OCR] Variant OCR result:', {
+            label: variant?.label,
+            lineCount: variantLines?.length ?? 0,
+            textLength: variantText?.length ?? 0
+          });
+
+          finalLines.push(...variantLines);
+          if (variantText) {
+            fullRawText += `${fullRawText ? '\n' : ''}[${variant?.label}]\n${variantText}`;
+          }
+        } catch (variantErr) {
+          console.error('[OCR] Variant OCR failed:', variant?.label, variantErr);
         }
       }
+
+      // Final fallback on original image if all variants failed
+      if ((finalLines?.length ?? 0) === 0 && !fullRawText.trim()) {
+        console.log('[OCR] All variant OCR attempts empty; retrying on original image...');
+        const fallbackResult = await worker.recognize(imageData);
+        finalLines = fallbackResult?.data?.lines ?? [];
+        fullRawText = (fallbackResult?.data?.text ?? '').trim();
+      }
+      const rawOcrText = fullRawText.trim();
+      console.log('[OCR] Combined OCR lines count:', finalLines?.length ?? 0);
+      console.log('[OCR] Combined OCR text length:', rawOcrText?.length ?? 0);
+      console.log('[OCR] Raw combined OCR output:', rawOcrText);
+
+      const medicineFocusedText = getMedicineFocusedTextFromOcr(finalLines, rawOcrText);
+      console.log('[OCR] Medicine-focused OCR output:', medicineFocusedText);
+
+      setExtractedText(medicineFocusedText || rawOcrText || '');
+
+      let candidates = [];
+      try {
+        console.log('[OCR] Extracting medicine candidates from OCR text...');
+        candidates = extractMedicinesFromText(finalLines, medicineFocusedText || rawOcrText || '') || [];
+      } catch (extractErr) {
+        console.error('[OCR] Extraction failed:', extractErr);
+      }
       
-      if (medsFound && medsFound.length > 0) {
+      const medsFound = (candidates ?? []).map((item) => item?.name).filter(Boolean);
+      console.log('[OCR] Candidate medicines:', medsFound);
+      
+      if ((medsFound?.length ?? 0) > 0) {
         setDetectedMeds(medsFound);
-        setMedicine(medsFound[0]);
-        toast.success(`Found ${medsFound.length} medicine(s)!`, { id: loadingToast });
+        toast.success(`OCR complete. ${medsFound.length} medicine candidate(s) found.`, { id: loadingToast });
+      } else if ((medicineFocusedText || rawOcrText)) {
+        toast.success('OCR complete. Review text and select medicine manually.', { id: loadingToast });
       } else {
-        toast.error("No medicines detected. Please ensure the photo is clear.", { id: loadingToast });
+        toast.error('No text detected. Please upload a clearer prescription image.', { id: loadingToast });
       }
     } catch (err) {
-      console.error("CRITICAL OCR FLOW ERROR:", err);
-      toast.error(`Scan failed: ${err.message}`, { id: loadingToast });
+      console.error('[OCR] Critical flow error:', err);
+      toast.error(`Scan failed: ${err?.message || 'Unknown OCR error'}`, { id: loadingToast });
     } finally {
+      if (worker) {
+        try {
+          await worker.terminate();
+          console.log('[OCR] Worker terminated.');
+        } catch (terminateErr) {
+          console.error('[OCR] Worker termination failed:', terminateErr);
+        }
+      }
       setIsScanning(false);
-      if (e.target) e.target.value = '';
+      if (e?.target) e.target.value = '';
+    }
+  };
+
+  const handleCopyExtractedText = async () => {
+    if (!extractedText?.trim()) {
+      toast.error('No extracted text to copy.');
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(extractedText);
+      toast.success('Extracted text copied.');
+      console.log('[OCR] Extracted text copied to clipboard.');
+    } catch (copyErr) {
+      console.error('[OCR] Clipboard copy failed:', copyErr);
+      toast.error('Copy failed. Please copy manually from the text box.');
     }
   };
 
@@ -322,7 +443,35 @@ const App = () => {
                 </div>
               </div>
 
-              {detectedMeds.length > 1 && (
+              {extractedText && (
+                <div className="p-3 bg-surface-container-low rounded-md border border-surface-dim mt-2 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-on-surface-variant uppercase block">Detected Text</span>
+                    <button
+                      type="button"
+                      onClick={handleCopyExtractedText}
+                      className="text-xs px-2 py-1 rounded border border-surface-dim bg-white hover:border-secondary transition-all flex items-center gap-1"
+                    >
+                      <Copy className="w-3 h-3" />
+                      Copy
+                    </button>
+                  </div>
+                  <textarea
+                    value={extractedText}
+                    onChange={(event) => setExtractedText(event.target.value)}
+                    className="w-full min-h-28 max-h-72 overflow-y-auto p-3 text-sm bg-white rounded-md border border-surface-dim focus:ring-2 focus:ring-secondary outline-none"
+                    placeholder="OCR extracted text will appear here..."
+                  />
+                  {originalImagePreview && (
+                    <div className="pt-2">
+                      <span className="text-[10px] uppercase opacity-60 block mb-1">Original Image</span>
+                      <img src={originalImagePreview} alt="Original prescription" className="w-full rounded border border-surface-dim" />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(detectedMeds?.length ?? 0) > 0 && (
                 <div className="p-3 bg-secondary/5 rounded-md border border-secondary/10 mt-2">
                   <span className="text-xs font-bold text-secondary uppercase block mb-1">Detected Medicines (Tap to select)</span>
                   <div className="flex flex-wrap gap-2">
@@ -330,7 +479,10 @@ const App = () => {
                       <button 
                         key={i}
                         type="button"
-                        onClick={() => setMedicine(med)}
+                        onClick={() => {
+                          setMedicine(med);
+                          console.log('[OCR] Medicine selected from chip:', med);
+                        }}
                         className={`text-xs px-2 py-1 rounded border transition-all ${medicine === med ? 'bg-secondary text-white border-secondary' : 'bg-white text-on-surface border-surface-dim hover:border-secondary'}`}
                       >
                         {med}
@@ -423,11 +575,11 @@ const App = () => {
                     </div>
                   </div>
 
-                  {result.side_effects.length > 0 && (
+                  {(result?.side_effects?.length ?? 0) > 0 && (
                     <div className="pl-12 space-y-2">
                       <h4 className="text-sm font-bold uppercase tracking-wider text-error">Possible Side Effects</h4>
                       <ul className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                        {result.side_effects.map((effect, i) => (
+                        {(result?.side_effects ?? []).map((effect, i) => (
                           <li key={i} className="text-sm flex items-center gap-2">
                             <span className="w-1.5 h-1.5 bg-error rounded-full" />
                             {effect}
@@ -445,11 +597,11 @@ const App = () => {
                     </div>
                   </div>
 
-                  {result.safer_alternatives.length > 0 && (
+                  {(result?.safer_alternatives?.length ?? 0) > 0 && (
                     <div className="pt-4 border-t border-surface-dim">
                       <h4 className="text-sm font-bold mb-3">Safer Alternatives</h4>
                       <div className="flex flex-wrap gap-2">
-                        {result.safer_alternatives.map((alt, i) => (
+                        {(result?.safer_alternatives ?? []).map((alt, i) => (
                           <span key={i} className="px-3 py-1 bg-success/10 text-success rounded-full text-sm font-medium border border-success/20">
                             {alt}
                           </span>

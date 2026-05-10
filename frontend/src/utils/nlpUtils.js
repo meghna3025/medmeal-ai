@@ -10,7 +10,7 @@ const MEDICINES = [
 const FOODS = [
   'milk', 'cheese', 'yogurt', 'juice', 'alcohol', 'caffeine', 'coffee', 
   'grapefruit', 'banana', 'orange', 'spinach', 'kale', 'soy', 'walnut', 
-  'fiber', 'tea', 'apple', 'rice', 'bread', 'mango'
+  'fiber', 'tea', 'apple', 'rice', 'bread', 'mango', 'whisky', 'whiskey', 'curd'
 ];
 
 /**
@@ -19,40 +19,97 @@ const FOODS = [
  */
 export const extractEntities = async (text) => {
   if (!text) return { medicine: '', food: '' };
-  const doc = nlp(text.toLowerCase());
+  const lowerText = text.toLowerCase().replace(/[?.!,]/g, ' ');
+  const doc = nlp(lowerText);
+  const words = lowerText.split(/\s+/).filter(Boolean);
+  const normalizedText = ` ${lowerText} `;
+
+  console.log('[NLP] Raw transcript:', text);
   
-  let detectedMed = '';
-  let detectedFood = '';
+  const medicineCueWords = ['took', 'taking', 'had', 'prescribed', 'using', 'on'];
+  const foodCueWords = ['eat', 'drink', 'have', 'consume', 'with', 'want'];
+  const stopWords = new Set([
+    'i', 'can', 'while', 'after', 'before', 'now', 'please', 'to', 'the', 'a', 'an', 'and', 'or', 'is', 'am'
+  ]);
 
-  // 1. Try to find medicines using the predefined list
-  MEDICINES.forEach(med => {
-    if (text.toLowerCase().includes(med)) {
-      detectedMed = med;
+  const findEntityNearCue = (cues, dictionary, maxLookAhead = 6) => {
+    for (let i = 0; i < words.length; i += 1) {
+      if (!cues.includes(words[i])) continue;
+
+      const phraseWindow = words.slice(i + 1, i + 1 + maxLookAhead).join(' ');
+      for (const dictValue of dictionary) {
+        const escaped = dictValue.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const exactWordRegex = new RegExp(`\\b${escaped}\\b`, 'i');
+        if (exactWordRegex.test(phraseWindow)) {
+          console.log('[NLP] Cue-based match:', {
+            cue: words[i],
+            candidate: dictValue,
+            window: phraseWindow
+          });
+          return dictValue;
+        }
+      }
+
+      // fallback to first non-stopword token after cue
+      for (let j = i + 1; j < Math.min(words.length, i + 1 + maxLookAhead); j += 1) {
+        const candidate = words[j]?.replace(/[^a-z]/g, '') || '';
+        if (!candidate || stopWords.has(candidate)) continue;
+        if (candidate.length >= 3) {
+          console.log('[NLP] Cue token fallback:', { cue: words[i], candidate });
+          return candidate;
+        }
+      }
     }
-  });
+    return '';
+  };
 
-  // 2. Try to find foods using the predefined list
-  FOODS.forEach(food => {
-    if (text.toLowerCase().includes(food)) {
-      detectedFood = food;
-    }
-  });
+  // 1. Cue-word extraction first (most reliable for conversational voice input)
+  let detectedMed = findEntityNearCue(medicineCueWords, MEDICINES, 8);
+  let detectedFood = findEntityNearCue(foodCueWords, FOODS, 8);
 
-  // 3. Fallback to NLP nouns if not found in list
+  // 2. Dictionary scan fallback
+  if (!detectedMed) {
+    MEDICINES.forEach((med) => {
+      const medRegex = new RegExp(`\\b${med}\\b`, 'i');
+      if (medRegex.test(normalizedText)) detectedMed = med;
+    });
+  }
+
+  if (!detectedFood) {
+    FOODS.forEach((food) => {
+      const foodRegex = new RegExp(`\\b${food}\\b`, 'i');
+      if (foodRegex.test(normalizedText)) detectedFood = food;
+    });
+  }
+
+  // 3. NLP noun fallback (conservative)
   if (!detectedMed || !detectedFood) {
-    const nouns = doc.nouns().out('array');
-    
-    // Heuristic: If we found one in the list, the other is likely another noun
-    if (detectedMed && !detectedFood) {
-      detectedFood = nouns.find(n => n !== detectedMed && !['i', 'planning', 'time', 'dose'].includes(n)) || '';
-    } else if (!detectedMed && detectedFood) {
-      detectedMed = nouns.find(n => n !== detectedFood && !['i', 'planning', 'time', 'dose'].includes(n)) || '';
-    } else if (!detectedMed && !detectedFood) {
-      // Very basic fallback
-      detectedMed = nouns[0] || '';
-      detectedFood = nouns[1] || '';
+    const nouns = doc.nouns().out('array').map((n) => n.toLowerCase());
+    console.log('[NLP] Noun fallback candidates:', nouns);
+
+    if (!detectedMed) {
+      detectedMed = nouns.find((n) => MEDICINES.includes(n)) || detectedMed;
+    }
+    if (!detectedFood) {
+      detectedFood = nouns.find((n) => FOODS.includes(n)) || detectedFood;
     }
   }
+
+  // 4. Prevent duplicate extraction across medicine and food fields
+  if (detectedMed && detectedFood && detectedMed === detectedFood) {
+    console.log('[NLP] Duplicate entity detected; clearing food field:', detectedFood);
+    detectedFood = '';
+  }
+
+  // 5. Fail-safe: if food extraction fails, keep medicine and leave food empty
+  if (!detectedFood && detectedMed) {
+    console.log('[NLP] Food not detected. Keeping medicine only.', { medicine: detectedMed });
+  }
+
+  console.log('[NLP] Final extraction:', {
+    medicine: detectedMed,
+    food: detectedFood
+  });
 
   return {
     medicine: detectedMed.charAt(0).toUpperCase() + detectedMed.slice(1),
