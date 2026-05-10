@@ -28,11 +28,17 @@ class VoiceService:
             }
 
         prompt = f"""
-        Extract the medicine name and the food item from the following user query. 
+        Extract the primary medicine name and the food/drink item from the following user query.
+        
         Query: "{audio_text}"
         
-        Return the result as a JSON object with keys: "medicine" and "food".
-        If an entity is not found, set its value to null.
+        Guidelines:
+        1. "Medicine" should be the name of the drug or antibiotic.
+        2. "Food" should be the item they are planning to consume.
+        3. Return ONLY a valid JSON object.
+        4. If not found, use null.
+        
+        Format: {{"medicine": "string or null", "food": "string or null"}}
         """
         
         try:

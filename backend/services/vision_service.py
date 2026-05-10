@@ -1,4 +1,5 @@
 import os
+import base64
 import google.generativeai as genai
 from typing import List, Dict, Any
 
@@ -14,26 +15,55 @@ class VisionService:
 
     async def scan_prescription(self, image_data: str) -> Dict[str, Any]:
         """
-        image_data: Base64 string or image bytes
+        image_data: Base64 string from frontend
         """
         if not self.enabled:
-            # Mocked response for demo purposes
             return {
-                "extracted_medicines": ["Metformin", "Lisinopril"],
-                "confidence_score": 0.85,
-                "note": "AI Service not configured. This is a mocked response."
+                "extracted_medicines": [],
+                "confidence_score": 0.0,
+                "note": "AI Service not configured. Please set GOOGLE_API_KEY."
             }
 
-        prompt = "Extract all medicine names from this prescription image. Return ONLY a comma-separated list of names."
-        
-        # Actual implementation would convert b64 to bytes/image
-        # For brevity, assuming image processing is handled
         try:
-            # response = self.model.generate_content([prompt, image_parts])
-            # medicines = response.text.split(',')
+            # Handle data URL prefix
+            if "base64," in image_data:
+                image_data = image_data.split("base64,")[1]
+            
+            image_bytes = base64.b64decode(image_data)
+            
+            prompt = """
+            You are a highly skilled medical pharmacist and OCR expert. 
+            Extract ONLY the primary medicine names from this prescription.
+            
+            Look for:
+            1. Words ending in 'cin', 'mol', 'azole', 'formin', 'statin', 'pril'.
+            2. Words followed by 'mg', 'ml', 'tablet', or 'cap'.
+            3. Words preceded by 'Rx', 'Tab', 'Cap'.
+            
+            Examples of expected names: Amoxicillin, Paracetamol, Pantoprazole, Cetirizine.
+            
+            Ignore doctor names, clinic headers, addresses, and dates.
+            Return ONLY a comma-separated list of medicine names.
+            If no medicines are found, return 'None'.
+            """
+            
+            image_part = {
+                "mime_type": "image/jpeg",
+                "data": image_bytes
+            }
+            
+            response = await self.model.generate_content_async([prompt, image_part])
+            text = response.text.strip()
+            
+            if text.lower() == "none" or not text:
+                return {"extracted_medicines": [], "confidence_score": 0.0}
+                
+            medicines = [m.strip() for m in text.split(',') if m.strip()]
+            
             return {
-                "extracted_medicines": ["Metformin", "Lisinopril"],
-                "confidence_score": 0.92
+                "extracted_medicines": medicines,
+                "confidence_score": 0.98
             }
         except Exception as e:
+            print(f"Vision Service Error: {e}")
             return {"error": str(e), "extracted_medicines": []}

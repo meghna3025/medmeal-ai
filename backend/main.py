@@ -21,7 +21,23 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import time
+from fastapi import FastAPI, HTTPException, Depends, Request
+import logging
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("MediMeal-API")
+
 app = FastAPI(title="MediMeal AI API", version="1.0.0")
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    start_time = time.time()
+    response = await call_next(request)
+    duration = time.time() - start_time
+    logger.info(f"API: {request.method} {request.url.path} - Status: {response.status_code} - Duration: {duration:.2f}s")
+    return response
 
 # CORS for frontend integration
 app.add_middleware(
@@ -57,16 +73,27 @@ async def check_interaction(request: InteractionRequest):
         
     return result
 
-@app.post("/scan-prescription", response_model=PrescriptionScanResponse)
-async def scan_prescription(request: PrescriptionScanRequest):
-    result = await vision_service.scan_prescription(request.image_b64)
-    return result
-
 @app.post("/parse-voice-query", response_model=VoiceQueryResponse)
 async def parse_voice_query(request: VoiceQueryRequest):
-    result = await voice_service.parse_query(request.audio_text)
-    result["original_query"] = request.audio_text
-    return result
+    try:
+        logger.info(f"Parsing voice query: {len(request.audio_text)} chars")
+        result = await voice_service.parse_query(request.audio_text)
+        result["original_query"] = request.audio_text
+        return result
+    except Exception as e:
+        logger.error(f"Voice Query Parsing Failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Backend AI processing failed: {str(e)}")
+
+@app.post("/scan-prescription", response_model=PrescriptionScanResponse)
+async def scan_prescription(request: PrescriptionScanRequest):
+    try:
+        logger.info("Prescription scan requested (Base64 payload)")
+        result = await vision_service.scan_prescription(request.image_b64)
+        logger.info(f"Scan complete. Medicines found: {len(result.get('extracted_medicines', []))}")
+        return result
+    except Exception as e:
+        logger.error(f"Prescription Scan Failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"OCR Service failed: {str(e)}")
 
 @app.get("/multilingual-welcome/{language}")
 async def get_welcome(language: str):
